@@ -22,7 +22,7 @@ if errorlevel 1 (
 
 cl.exe /nologo /O2 /MT /W3 /D_WIN32_WINNT=0x0601 /DWIN32_LEAN_AND_MEAN ^
     /Fe:IGI2Trainer.exe main.cpp trainer.cpp ^
-    user32.lib gdi32.lib
+    user32.lib gdi32.lib /link /SUBSYSTEM:WINDOWS
 
 if errorlevel 1 (
     echo BUILD FAILED.
