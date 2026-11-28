@@ -1,12 +1,20 @@
 // trainer.h — the external trainer core.
 //
-// The trainer attaches to a running igi2.exe (retail 1.0) and drives the
-// five cheats by writing to the game's memory.  It never injects code and
-// never patches the exe's instructions: every cheat is a value write
-// (a flag, a float, a counter) reached through the pointer chain documented
-// in addresses.h.  If any hop of the chain fails to resolve, that cheat
+// The trainer attaches to a running igi2.exe and drives the five cheats
+// by writing to the game's memory.  It never injects code and never
+// patches the exe's instructions: every cheat is a value write (a flag,
+// a float, a counter) reached through the pointer chain documented in
+// addresses.h.  If any hop of the chain fails to resolve, that cheat
 // reports "unavailable" and nothing is written — a bad address can never
 // crash the game or the trainer.
+//
+// Version-agnostic: the player pointer (Game_ptGame) is found by a fast
+// path first (the known 1.0 address) and, if that fails, by a runtime
+// scan of the exe's memory for the instructions that load it (see
+// ScanForGamePtGame).  Either way the chain is validated before anything
+// is written.  The exe version is detected for display only — the
+// trainer never gates on it.  See addresses.h for the one assumption
+// this rests on (the struct offsets are the same across versions).
 //
 // Threading: the UI thread owns the window and the hotkeys.  A single
 // worker thread wakes every 100 ms, (re)attaches to the game if needed,
@@ -63,6 +71,13 @@ public:
     bool IsAccessDenied() const { return m_accessDenied; }
     std::uint32_t GamePid() const { return m_pid; }
 
+    // The exe version as read from igi2.exe's version resource
+    // ("" when unknown).  Display only — the trainer never gates on it.
+    const char* GameVersion() const { return m_version; }
+    // True when Game_ptGame was found by the runtime scan rather than
+    // the known 1.0 address (diagnostics; the UI does not show it).
+    bool GamePtGameDiscovered() const { return m_discovered; }
+
     // The worker thread sets this when a cheat is toggled so the UI can
     // flash the notification bar.  The UI clears it after drawing.
     // (A plain volatile is enough: one writer, one reader, no torn reads
@@ -78,6 +93,16 @@ private:
     void DetachFromGame();   // close the handle, clear cached pointers
     bool ResolvePointers();  // Game -> player -> weapon; validates each hop
     void ApplyCheats();      // write the enabled cheats (called each tick)
+
+    // Walk Game_ptGame -> Game -> player -> weapon, validating every hop.
+    // gamePtGameAddr is the RUNTIME address of the Game_ptGame variable.
+    // Sets m_player/m_weapon/m_cheatAvailable on success only.
+    bool TryResolvePlayer(std::uint32_t gamePtGameAddr);
+    // Scan the exe image for the instructions that load Game_ptGame
+    // (mov reg,[addr32] / mov eax,moffs32).  Returns the first candidate
+    // runtime address that passes TryResolvePlayer, or 0.  Reads only;
+    // runs once per attach, only when the fast path fails.
+    std::uint32_t ScanForGamePtGame();
 
     // One cheat's write.  Each returns false (and marks the cheat
     // unavailable) if any read/write in it fails.
@@ -109,8 +134,17 @@ private:
     HANDLE      m_hProcess;        // game process, or NULL
     std::uint32_t m_pid;           // game pid, 0 when detached
     std::uint32_t m_moduleBase;    // igi2.exe base in the game process
+    std::uint32_t m_moduleSize;    // igi2.exe image size in that process
     bool        m_attached;
     bool        m_accessDenied;    // OpenProcess failed: run as Administrator
+
+    // The Game_ptGame variable's runtime address (0 = not found yet).
+    // Found once per attach (fast path, else the scan) and cached; the
+    // chain itself is re-walked every tick from this address.
+    std::uint32_t m_gamePtGame;
+    bool        m_discovered;      // Game_ptGame came from the scan, not 1.0
+    bool        m_scanDone;        // scan already attempted for this attach
+    char        m_version[32];     // exe file version, "" when unknown
 
     // Resolved each tick (0 = not resolved).  Never cached across ticks
     // for longer than one ApplyCheats() pass.

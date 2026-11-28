@@ -1,7 +1,7 @@
-# I.G.I. 2: Covert Strike — Trainer (PC, retail 1.0)
+# I.G.I. 2: Covert Strike — Trainer (PC, retail)
 
 A standalone trainer for the retail PC game **I.G.I. 2: Covert Strike**
-(`igi2.exe`, version **1.0**). One exe, no installer, no DLLs, no internet.
+(`igi2.exe`, any retail version). One exe, no installer, no DLLs, no internet.
 Drop it in the game directory, run the game, run the trainer, press
 **F2–F6**.
 
@@ -37,21 +37,26 @@ elevated — right-click the trainer and **Run as administrator**.
 | F5 | No Recoil | Zeroes the weapon's live kickback angles every 100 ms, so the aim never kicks when you fire. |
 | F6 | No Reload | Keeps both magazines at 999, so the clip never empties and the reload state never starts. |
 
-**States in the window:** `ON` = actively writing. `STANDBY` = the
+**States in the window:** `ON` = actively writing. `ARMED` = the
 cheat is on but there is no target yet (you are in a menu, or no weapon
 is equipped — it starts working the moment you are in a mission with a
 weapon). `OFF` = toggled off. `UNVERIFIED` = the cheat's mechanism could
 not be pinned down, so the trainer refuses to run it (none of the five
 ship this way — see below).
 
+The window is intentionally minimal: the title, one status line, the
+five cheats, and the detected exe version in the footer. Everything
+else lives in this README.
+
 ## Requirements
 
-- **Retail `igi2.exe` version 1.0 only.** All addresses were taken from
-  the 1.0 exe (see "Addresses"). The 1.3 exe has a different layout —
-  the trainer will refuse to write (the pointer chain will not resolve)
-  rather than write to the wrong place, but the cheats will simply not
-  work. Check the version in the exe's Properties → Details
-  (File version should read `1.0.0.0`).
+- **Any retail `igi2.exe`.** The trainer detects the exe version (shown
+  in the footer) and does not gate on it: on 1.0 it uses the known
+  player-pointer address; on any other version it finds the player
+  pointer at runtime by scanning the exe's memory and validating what
+  it finds before writing (see "Addresses"). The 1.3 / scan path is
+  **unproven** until it is tested against a real 1.3 exe — if it does
+  not connect there, the cheats will show `ARMED` and nothing is written.
 - Windows 7 or later, 32-bit or 64-bit Windows. The trainer itself is a
   32-bit exe (the game is 32-bit).
 
@@ -87,6 +92,17 @@ its build PDBs). Nothing was guessed. The evidence for each address is
 cited in the comment above it in `addresses.h` (decomp symbol, file,
 line).
 
+**How a version is handled:** the trainer tries the known 1.0
+`Game_ptGame` address first (fast path). If that fails, it scans the
+loaded exe image for the instructions that load the player pointer
+(`mov reg,[addr32]` / `mov eax,moffs32`) and validates each candidate
+with the same chain + sanity checks — the first candidate that passes
+is used. The scan only reads; nothing is written until a candidate
+passes validation. The one assumption is that the struct offsets are
+the same across versions (layouts rarely change between patches). If a
+version moved a field, the scan fails its checks safely and the cheats
+stay `ARMED`. The 1.3 / scan path is **unproven** until tested.
+
 | Cheat | Mechanism | Status | Evidence |
 |-------|-----------|--------|----------|
 | F2 Infinite Health | `HumanPlayer_t.isInvincible` (player+3350) + reset `tHumanDamage.vDamage` (player+1020) + raise `vMaxDamage` (player+1024) | **VERIFIED** | `Game_ptGame` 0x834e218 (`igi2_globals.h:3890`); `Game_s.aptPlayerQTaskRef` +224 (`igi2_types.h:27498`); player is entry [2] (`Game_GetPlayerQTask`, `src/j/0/game.c:1853`); `HumanPlayer_t.isInvincible` +3350, `isUnlimitedAmmo` +3351 (`igi2_types.h:27408-27409`); `Human_s.tHumanDamage` +1020 (`igi2_types.h:26995`); `vDamage` +0 / `vMaxDamage` +4 (`igi2_types.h:19613-19614`); death = `vDamage >= vMaxDamage` (`src/j/0/humanai/humanai.c:10970`). |
@@ -104,7 +120,9 @@ every 100 ms):
 The trainer validates every hop (non-null, inside 32-bit user space,
 and a sanity read: `vMaxDamage` must be a plausible positive float and
 `isInvincible` must read 0 or 1). If any hop fails, that cheat reports
-`STANDBY`/`OFF` and nothing is written.
+`ARMED`/`OFF` and nothing is written. On 1.0 the chain starts at the
+known `Game_ptGame` (0x834e218); on other versions the trainer finds
+that address with the runtime scan first.
 
 ## What is UNVERIFIED (and why it is not in the trainer)
 
@@ -118,13 +136,19 @@ is lost — but if you want the classic patch, confirm the instruction
 address first (below) and fill the slot in; the trainer will then need
 the small patch/restore path adding.
 
-## Confirming an address (Cheat Engine, against the 1.0 exe)
+## Confirming an address (Cheat Engine, against your own exe)
 
-If you ever need to re-confirm an address (new exe build, a cheat not
-working), do it against your own 1.0 `igi2.exe` in Cheat Engine:
+If you ever need to re-confirm an address (a cheat not working, or the
+scan failing to find the player on a new version), do it against your
+own `igi2.exe` in Cheat Engine:
 
 1. Run the game, load a mission, attach Cheat Engine to `igi2.exe`.
 2. **Player object:** add the address `0x834e218` (4-byte pointer).
+   That is `Game_ptGame` on 1.0. On another version the address is
+   different — that is what the trainer's scan finds at runtime. If
+   the scan ever fails to find it, disassemble the exe and look for
+   the `mov reg,[addr32]` instructions that load the Game pointer;
+   the address that passes the chain below is the one to use.
    Follow it (`Game_s`), then `+232`, then `+8` — that is the
    `HumanPlayer_t*`. At that address `+3350` (byte) is `isInvincible`;
    `+1020` (float) is current damage, `+1024` (float) is max damage.

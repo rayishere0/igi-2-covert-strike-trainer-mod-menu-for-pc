@@ -1,4 +1,4 @@
-// addresses.h — IGI 2: Covert Strike (retail igi2.exe, version 1.0) cheat addresses.
+// addresses.h — IGI 2: Covert Strike (retail igi2.exe) cheat addresses.
 //
 // HOW THESE WERE FOUND
 //   Every address below comes from ShahriyarB/igi2-decomp, the C reconstruction
@@ -12,19 +12,40 @@
 //   Two rules were followed throughout:
 //     1. No address was invented.  If the decomp could not pin an address
 //        down, the cheat that needs it is marked UNVERIFIED below and the
-//        trainer refuses to write to it (see Trainer::IsVerified()).
+//        trainer refuses to write to it (see the `verified` field in
+//        trainer.h).
 //     2. The trainer never writes to a raw address.  It resolves a pointer
 //        chain from the single static global Game_ptGame, validates every
 //        hop (non-null, readable, sane value), and only then writes.
 //        A failed hop means "cheat unavailable", never a crash.
 //
+// VERSION-AGNOSTIC
+//   The trainer does not care which retail exe version it is attached
+//   to.  It finds Game_ptGame two ways:
+//     1. Fast path — the known 1.0 address below (kGamePtGameVa).
+//     2. Discovery — if the fast path fails, it scans the loaded exe
+//        image for the instructions that load Game_ptGame
+//        (mov reg,[addr32] / mov eax,moffs32 — see the pattern
+//        constants below) and validates each candidate with the same
+//        chain + sanity checks.  The first candidate that passes is
+//        used.  The scan only READS; nothing is written until a
+//        candidate passes validation.
+//   The ONE assumption: the STRUCT offsets below (+232/+8 for the
+//   player chain, +1020/+1024 damage, +3350/+3351 flags, +1320
+//   weapon, and the Weapon_s offsets) are the same across versions.
+//   Struct layouts rarely change between patches, but if a version
+//   moved a field, the offsets would need a per-version table and
+//   the scan would fail its sanity checks (safely — nothing written).
+//   The 1.3 / scan path is UNPROVEN until it is tested against a real
+//   1.3 exe; the 1.0 fast path is the verified one.
+//
 // IMAGE BASE
-//   The retail 1.0 exe is based at 0x400000 and has no ASLR (a 2003 exe).
-//   The trainer still does the right thing if the module is ever relocated:
-//   it reads the real base of igi2.exe in the target process (Toolhelp32
-//   module snapshot) and adds RVA = VA - 0x400000 to it.  All VAs below are
-//   given as absolute virtual addresses for the 1.0 exe; the code converts
-//   them with Addr::Rva().
+//   Retail igi2.exe builds are based at 0x400000 and have no ASLR
+//   (a 2003 exe).  The trainer still does the right thing if the module
+//   is ever relocated: it reads the real base of igi2.exe in the target
+//   process (Toolhelp32 module snapshot) and adds RVA = VA - 0x400000
+//   to it.  All VAs below are given as absolute virtual addresses for
+//   the 1.0 exe; the code converts them with Addr::Rva().
 //
 #pragma once
 
@@ -44,6 +65,21 @@ constexpr std::uint32_t kImageBase = 0x400000;   // retail 1.0 exe image base
 //     #define Game_ptGame (*(igi2_g_Game_ptGame *)IGI2_ADDR(0x834e218))
 // ---------------------------------------------------------------------------
 constexpr std::uint32_t kGamePtGameVa = 0x834e218;
+
+// ---------------------------------------------------------------------------
+// Discovery scan patterns (trainer.cpp ScanForGamePtGame).
+//   The scan looks for the two instruction forms that load a global
+//   pointer by absolute address, and reads the addr32 operand as a
+//   candidate Game_ptGame.  False matches inside other instructions'
+//   immediates are expected — the chain + sanity validation in
+//   TryResolvePlayer filters them out.
+// ---------------------------------------------------------------------------
+constexpr std::uint8_t kScanMovEaxMoffs = 0xA1;  // A1 <addr32>  mov eax, moffs32
+constexpr std::uint8_t kScanMovRegMem   = 0x8B;  // 8B <modrm> <addr32>  mov reg, [disp32]
+// modrm bytes for mov reg,[disp32]: mod=00, rm=101, reg=0..7.
+constexpr std::uint8_t kScanMovModrm[8] = {
+    0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D
+};
 
 // ---------------------------------------------------------------------------
 // Game_s: the active-player QTask reference array.

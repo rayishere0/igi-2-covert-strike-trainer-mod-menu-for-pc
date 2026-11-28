@@ -1,13 +1,15 @@
-// main.cpp — IGI 2: Covert Strike trainer (retail 1.0, external).
+// main.cpp — IGI 2: Covert Strike trainer (external).
 //
 // A single standalone Win32 exe: drop it in the game directory, run the
 // game, run the trainer.  F2–F6 toggle the cheats (registered as global
 // hotkeys, so they work while the game window has focus).  The trainer
-// window shows the cheat list, the link status and the notification bar.
+// window shows only what it has to: the title, the link status, the
+// cheat list, and the detected exe version.  Nothing else.
 //
 // The UI is drawn by hand with GDI (no dialogs, no common controls):
-// a dark tactical briefing screen — near-black greens, stencil-style
-// monospace type, amber accents.  Nothing glossy, nothing glowing.
+// a dark tactical briefing screen — near-black greens, amber title,
+// pale green text.  Nothing glossy, nothing glowing, no explanatory
+// text in the window at all — the README carries the details.
 //
 // Build: build.bat (MSVC) or CMakeLists.txt (MinGW).  See README.md.
 //
@@ -19,36 +21,34 @@
 using namespace igi2;
 
 // ---------------------------------------------------------------------------
-// Look (dark tactical briefing screen)
+// Look (dark tactical briefing screen, used sparingly)
 // ---------------------------------------------------------------------------
 namespace
 {
-constexpr COLORREF kBg        = RGB(0x0B, 0x0F, 0x0A);  // near-black green
-constexpr COLORREF kPanel     = RGB(0x12, 0x1A, 0x10);  // panel green
-constexpr COLORREF kPanelLine = RGB(0x2A, 0x3A, 0x22);  // olive rule
-constexpr COLORREF kTitle     = RGB(0xE0, 0xA8, 0x3C);  // amber
-constexpr COLORREF kText      = RGB(0xC7, 0xD3, 0xB8);  // pale green
-constexpr COLORREF kDim       = RGB(0x5C, 0x6B, 0x52);  // dim green
-constexpr COLORREF kOn        = RGB(0x8F, 0xD1, 0x4F);  // bright green
-constexpr COLORREF kOff       = RGB(0x8A, 0x6A, 0x5A);  // muted (off)
-constexpr COLORREF kStandby   = RGB(0xE0, 0xA8, 0x3C);  // amber (armed, no target)
-constexpr COLORREF kDanger    = RGB(0xC0, 0x56, 0x3A);  // muted red (deactivated)
+constexpr COLORREF kBg       = RGB(0x0B, 0x0F, 0x0A);  // near-black green
+constexpr COLORREF kTitle    = RGB(0xE0, 0xA8, 0x3C);  // amber
+constexpr COLORREF kText     = RGB(0xC7, 0xD3, 0xB8);  // pale green
+constexpr COLORREF kDim      = RGB(0x5C, 0x6B, 0x52);  // dim green
+constexpr COLORREF kOn       = RGB(0x8F, 0xD1, 0x4F);  // bright green
+constexpr COLORREF kOff      = RGB(0x6E, 0x6E, 0x6E);  // dim grey
+constexpr COLORREF kDanger   = RGB(0xC0, 0x56, 0x3A);  // muted red
+constexpr COLORREF kHairline = RGB(0x2A, 0x3A, 0x22);  // olive rule
 
-constexpr int kClientW = 560;
-constexpr int kClientH = 470;
-constexpr int kMargin  = 18;
+constexpr int kClientW = 480;
+constexpr int kClientH = 360;
+constexpr int kMargin  = 20;
 
 // Notification: how long it flashes, and the blink period.
-constexpr DWORD kNotifyMs   = 2500;
-constexpr DWORD kBlinkMs    = 180;
-constexpr DWORD kFadeMs     = 500;   // last 500 ms fade toward background
+constexpr DWORD kNotifyMs = 2500;
+constexpr DWORD kBlinkMs  = 180;
+constexpr DWORD kFadeMs   = 500;   // last 500 ms fade toward background
 
 Trainer g_trainer;
 
-HFONT g_hFontTitle  = NULL;  // big amber title
-HFONT g_hFontHead   = NULL;  // section headers
-HFONT g_hFontBody   = NULL;  // cheat rows / status
-HFONT g_hFontSmall  = NULL;  // footer / hints
+HFONT g_hFontTitle = NULL;  // title
+HFONT g_hFontHead  = NULL;  // notification / state
+HFONT g_hFontBody  = NULL;  // cheat rows / status
+HFONT g_hFontSmall = NULL;  // footer
 
 // Notification state (written by the hotkey handler, read by the painter).
 char  g_notifyText[128] = "";
@@ -100,11 +100,6 @@ int TextWidth(HDC hdc, const char* text, HFONT font)
     return sz.cx;
 }
 
-void DrawRule(HDC hdc, int x, int y, int w)
-{
-    FillRect(hdc, x, y, w, 1, kPanelLine);
-}
-
 // --- the scene -------------------------------------------------------------
 void DrawScene(HDC hdc)
 {
@@ -113,7 +108,9 @@ void DrawScene(HDC hdc)
 
     int y = kMargin;
 
-    // Notification bar (top-left), only while a toggle is fresh.
+    // Notification band (fixed height, so the layout never shifts).
+    // One clean line of text only — no bar, no panel behind it.
+    const int kNotifyH = 20;
     if (g_notifyActive)
     {
         const DWORD age = now - g_notifyStart;
@@ -139,104 +136,53 @@ void DrawScene(HDC hdc)
                 color = Blend(base, kBg, t);
             }
             if (show)
-            {
-                // Accent bar on the left + the message, IGI 2 style
-                // (the game flashes its own messages top-left).
-                FillRect(hdc, kMargin, y, 4, 26, base);
-                FillRect(hdc, kMargin + 4, y, kClientW - 2 * kMargin - 4, 26,
-                         kPanel);
-                DrawText(hdc, kMargin + 14, y + 6, g_notifyText, color,
-                         g_hFontHead);
-            }
+                DrawText(hdc, kMargin, y, g_notifyText, color, g_hFontHead);
         }
     }
-    y += 26 + 14;
+    y += kNotifyH + 10;
 
-    // Title block.
-    DrawText(hdc, kMargin, y, "I.G.I. 2 — COVERT STRIKE", kTitle, g_hFontTitle);
-    y += 30;
-    DrawText(hdc, kMargin, y, "FIELD TRAINER  //  STANDALONE  //  RETAIL 1.0 EXE",
-             kDim, g_hFontSmall);
-    y += 20;
-    DrawRule(hdc, kMargin, y, kClientW - 2 * kMargin);
-    y += 14;
+    // Title.
+    DrawText(hdc, kMargin, y, "I.G.I. 2 — TRAINER", kTitle, g_hFontTitle);
+    y += 32;
 
-    // Target / link status.
-    DrawText(hdc, kMargin, y, "TARGET", kDim, g_hFontHead);
+    // Status: one line — a small coloured dot + short text.
+    COLORREF dotColor = kTitle;
+    const char* statusText = "Waiting for igi2.exe…";
     if (g_trainer.IsGameAttached())
     {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "igi2.exe  —  LINKED   PID %lu   BASE 0x%08X",
-                      static_cast<unsigned long>(g_trainer.GamePid()),
-                      0x400000u);
-        DrawText(hdc, kMargin + 90, y, buf, kOn, g_hFontBody);
+        dotColor = kOn;
+        statusText = "Connected";
     }
     else if (g_trainer.IsAccessDenied())
     {
-        DrawText(hdc, kMargin + 90, y,
-                 "igi2.exe found — ACCESS DENIED: run trainer as Administrator",
-                 kDanger, g_hFontBody);
+        dotColor = kDanger;
+        statusText = "Access denied — run as administrator";
     }
-    else
     {
-        DrawText(hdc, kMargin + 90, y, "WAITING FOR igi2.exe ...",
-                 kStandby, g_hFontBody);
+        HBRUSH br = CreateSolidBrush(dotColor);
+        HBRUSH oldBr = static_cast<HBRUSH>(SelectObject(hdc, br));
+        HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, GetStockObject(NULL_PEN)));
+        Ellipse(hdc, kMargin, y + 3, kMargin + 10, y + 13);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBr);
+        DeleteObject(br);
     }
-    y += 26;
-    DrawRule(hdc, kMargin, y, kClientW - 2 * kMargin);
-    y += 16;
+    DrawText(hdc, kMargin + 16, y, statusText, kText, g_hFontBody);
+    y += 32;
 
-    // Cheat list header.
-    DrawText(hdc, kMargin, y, "CHEATS", kDim, g_hFontHead);
-    DrawText(hdc, kClientW - kMargin - TextWidth(hdc, "STATE", g_hFontHead),
-             y, "STATE", kDim, g_hFontHead);
-    y += 22;
-
-    // Cheat rows.
+    // Cheat rows: key + name on the left, state on the right.
     for (int i = 0; i < Trainer::kCheatCount; ++i)
     {
         const CheatDef& c = Trainer::kCheats[i];
         const bool on = g_trainer.IsCheatOn(i);
         const bool avail = g_trainer.IsCheatAvailable(i);
 
-        const int rowY = y;
-        const int rowH = 34;
-        // Row panel (alternating shade so the list reads as a table).
-        if (i % 2 == 0)
-            FillRect(hdc, kMargin, rowY, kClientW - 2 * kMargin, rowH, kPanel);
-        FillRect(hdc, kMargin, rowY + rowH - 1, kClientW - 2 * kMargin, 1,
-                 kPanelLine);
-
-        // Key box: [F2]
-        char keyBuf[16];
-        std::snprintf(keyBuf, sizeof(keyBuf), "[%s]", c.keyLabel);
-        const int keyX = kMargin + 10;
-        const int keyW = TextWidth(hdc, keyBuf, g_hFontHead) + 12;
-        // Key box outline.
-        {
-            HPEN pen = CreatePen(PS_SOLID, 1, on ? kOn : kPanelLine);
-            HBRUSH oldBr = static_cast<HBRUSH>(SelectObject(hdc, GetStockObject(NULL_BRUSH)));
-            HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, pen));
-            Rectangle(hdc, keyX, rowY + 7, keyX + keyW, rowY + 27);
-            SelectObject(hdc, oldPen);
-            SelectObject(hdc, oldBr);
-            DeleteObject(pen);
-        }
-        DrawText(hdc, keyX + 6, rowY + 10, keyBuf, on ? kOn : kText,
-                 g_hFontHead);
-
-        // Cheat name.
-        const int nameX = keyX + keyW + 14;
-        DrawText(hdc, nameX, rowY + 10, c.name, on ? kText : kDim,
-                 g_hFontBody);
-
-        // State (right aligned).
         const char* state = "OFF";
         COLORREF stateColor = kOff;
         if (!c.verified)
         {
             state = "UNVERIFIED";
-            stateColor = kStandby;
+            stateColor = kTitle;
         }
         else if (on && avail)
         {
@@ -245,47 +191,31 @@ void DrawScene(HDC hdc)
         }
         else if (on && !avail)
         {
-            state = "STANDBY";
-            stateColor = kStandby;
+            state = "ARMED";
+            stateColor = kTitle;
         }
-        const int stateW = TextWidth(hdc, state, g_hFontHead);
-        const int stateX = kClientW - kMargin - 10 - stateW;
 
-        // Dotted leader between the name and the state.
-        const int nameEnd = nameX + TextWidth(hdc, c.name, g_hFontBody);
-        const int dotsStart = nameEnd + 10;
-        const int dotsEnd = stateX - 10;
-        if (dotsEnd > dotsStart)
-        {
-            SetTextColor(hdc, kDim);
-            SelectObject(hdc, g_hFontBody);
-            int x = dotsStart;
-            while (x < dotsEnd)
-            {
-                TextOutA(hdc, x, rowY + 10, ".", 1);
-                x += 7;
-            }
-        }
-        DrawText(hdc, stateX, rowY + 10, state, stateColor, g_hFontHead);
-        y += rowH + 4;
+        DrawText(hdc, kMargin, y, c.keyLabel, kDim, g_hFontBody);
+        DrawText(hdc, kMargin + 34, y, c.name, on ? kText : kDim,
+                 g_hFontBody);
+        const int stateW = TextWidth(hdc, state, g_hFontHead);
+        DrawText(hdc, kClientW - kMargin - stateW, y, state, stateColor,
+                 g_hFontHead);
+        y += 40;
     }
 
-    y += 8;
-    DrawRule(hdc, kMargin, y, kClientW - 2 * kMargin);
-    y += 12;
+    // One hairline under the list, then the footer.
+    FillRect(hdc, kMargin, y, kClientW - 2 * kMargin, 1, kHairline);
+    y += 14;
 
-    // Footer.
-    DrawText(hdc, kMargin, y,
-             "F2-F6 toggle while the game is focused (global hotkeys).",
-             kDim, g_hFontSmall);
-    y += 18;
-    DrawText(hdc, kMargin, y,
-             "Addresses verified against the 1.0 decomp — see README.md.",
-             kDim, g_hFontSmall);
-    y += 18;
-    DrawText(hdc, kMargin, y,
-             "STANDBY = cheat on, but no target yet (menu / no weapon).",
-             kDim, g_hFontSmall);
+    // Footer: the detected exe version, nothing else.
+    char ver[64];
+    const char* v = g_trainer.GameVersion();
+    if (v && *v)
+        std::snprintf(ver, sizeof(ver), "igi2.exe %s", v);
+    else
+        std::snprintf(ver, sizeof(ver), "igi2.exe — version unknown");
+    DrawText(hdc, kMargin, y, ver, kDim, g_hFontSmall);
 }
 
 }  // namespace
@@ -297,7 +227,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
     case WM_CREATE:
     {
-        g_hFontTitle = MakeFont(24, true);
+        g_hFontTitle = MakeFont(20, true);
         g_hFontHead  = MakeFont(15, true);
         g_hFontBody  = MakeFont(15, false);
         g_hFontSmall = MakeFont(13, false);
@@ -389,7 +319,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow)
     AdjustWindowRect(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
                          WS_MINIMIZEBOX, FALSE);
     HWND hwnd = CreateWindowExA(
-        WS_EX_TOPMOST, kClass, "I.G.I. 2 — Covert Strike Trainer",
+        WS_EX_TOPMOST, kClass, "I.G.I. 2 — Trainer",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         NULL, NULL, hInst, NULL);

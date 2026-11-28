@@ -15,7 +15,10 @@
 #include "trainer.h"
 #include "addresses.h"
 
+#include <cstdio>
 #include <cstring>
+#include <set>
+#include <vector>
 #include <tlhelp32.h>
 
 namespace igi2
@@ -38,12 +41,14 @@ constexpr float         kHugeMaxDamage = 1.0e9f;
 
 Trainer::Trainer()
     : m_lastToggleIndex(-1), m_lastToggleOn(false)
-    , m_hProcess(NULL), m_pid(0), m_moduleBase(kImageBase), m_attached(false)
-    , m_accessDenied(false)
+    , m_hProcess(NULL), m_pid(0), m_moduleBase(kImageBase)
+    , m_moduleSize(0), m_attached(false), m_accessDenied(false)
+    , m_gamePtGame(0), m_discovered(false), m_scanDone(false)
     , m_player(0), m_weapon(0)
     , m_savedMaxDamage(0.0f), m_haveSavedMaxDamage(false)
     , m_stopRequested(false), m_hThread(NULL)
 {
+    m_version[0] = '\0';
     for (int i = 0; i < kCheatCount; ++i)
     {
         m_cheatOn[i] = false;
@@ -123,6 +128,84 @@ void Trainer::WorkerLoop()
     }
 }
 
+// VS_FIXEDFILEINFO, defined here because mingw-w64 does not ship
+// ver.h in this environment (and the trainer loads version.dll
+// dynamically, so it needs no version .lib either).  Layout is the
+// documented one; only dwFileVersionMS/LS are read.
+struct VersionFixedInfo
+{
+    DWORD dwSignature;
+    DWORD dwStrucVersion;
+    DWORD dwFileVersionMS;
+    DWORD dwFileVersionLS;
+    DWORD dwProductVersionMS;
+    DWORD dwProductVersionLS;
+    DWORD dwFileFlagsMask;
+    DWORD dwFileFlags;
+    DWORD dwFileOS;
+    DWORD dwFileType;
+    DWORD dwFileSubtype;
+    DWORD dwFileDateMS;
+    DWORD dwFileDateLS;
+};
+
+// Read an exe's file version (e.g. "1.3.0.0") from its version resource.
+// version.dll is loaded dynamically so the build needs no extra .lib.
+// Returns false when the file has no version resource.  Display only —
+// the trainer never gates on the version.
+static bool QueryFileVersion(const char* path, char* out, std::size_t outSize)
+{
+    out[0] = '\0';
+    HMODULE hVer = LoadLibraryA("version.dll");
+    if (!hVer)
+        return false;
+    typedef DWORD (WINAPI* PFN_GetFileVersionInfoSizeA)(LPCSTR, LPDWORD);
+    typedef BOOL (WINAPI* PFN_GetFileVersionInfoA)(LPCSTR, DWORD, DWORD, LPVOID);
+    typedef BOOL (WINAPI* PFN_VerQueryValueA)(LPCVOID, LPCSTR, LPVOID*, PUINT);
+    // (GetProcAddress returns FARPROC; cast via void* so the cast
+    //  between function types does not trip -Wcast-function-type.)
+    const PFN_GetFileVersionInfoSizeA pGetSize =
+        reinterpret_cast<PFN_GetFileVersionInfoSizeA>(
+            reinterpret_cast<void*>(
+                GetProcAddress(hVer, "GetFileVersionInfoSizeA")));
+    const PFN_GetFileVersionInfoA pGetInfo =
+        reinterpret_cast<PFN_GetFileVersionInfoA>(
+            reinterpret_cast<void*>(
+                GetProcAddress(hVer, "GetFileVersionInfoA")));
+    const PFN_VerQueryValueA pQuery =
+        reinterpret_cast<PFN_VerQueryValueA>(
+            reinterpret_cast<void*>(
+                GetProcAddress(hVer, "VerQueryValueA")));
+    bool ok = false;
+    if (pGetSize && pGetInfo && pQuery)
+    {
+        DWORD handle = 0;
+        const DWORD size = pGetSize(path, &handle);
+        if (size > 0)
+        {
+            std::vector<BYTE> buf(size);
+            if (pGetInfo(path, handle, size, buf.data()))
+            {
+                VersionFixedInfo* info = NULL;
+                UINT len = 0;
+                if (pQuery(buf.data(), "\\",
+                           reinterpret_cast<LPVOID*>(&info), &len) &&
+                    info && len >= sizeof(VersionFixedInfo))
+                {
+                    std::snprintf(out, outSize, "%u.%u.%u.%u",
+                        static_cast<unsigned>(HIWORD(info->dwFileVersionMS)),
+                        static_cast<unsigned>(LOWORD(info->dwFileVersionMS)),
+                        static_cast<unsigned>(HIWORD(info->dwFileVersionLS)),
+                        static_cast<unsigned>(LOWORD(info->dwFileVersionLS)));
+                    ok = true;
+                }
+            }
+        }
+    }
+    FreeLibrary(hVer);
+    return ok;
+}
+
 bool Trainer::AttachToGame()
 {
     // 1. Find the process.
@@ -160,10 +243,14 @@ bool Trainer::AttachToGame()
     }
     m_accessDenied = false;
 
-    // 3. Get the real base of igi2.exe in that process (ASLR-proof:
-    //    the 1.0 exe is fixed at 0x400000, but if it were ever relocated
-    //    the RVAs in addresses.h still land correctly).
+    // 3. Get the real base (and size) of igi2.exe in that process
+    //    (ASLR-proof: the retail exe is fixed at 0x400000, but if it
+    //    were ever relocated the RVAs in addresses.h still land
+    //    correctly).  The path is used to read the exe's file version
+    //    (display only — the trainer never gates on it).
     std::uint32_t base = kImageBase;
+    std::uint32_t modSize = 0;
+    char exePath[MAX_PATH] = "";
     HANDLE modSnap = CreateToolhelp32Snapshot(
         TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (modSnap != INVALID_HANDLE_VALUE)
@@ -178,6 +265,13 @@ bool Trainer::AttachToGame()
                 {
                     base = static_cast<std::uint32_t>(
                         reinterpret_cast<std::uintptr_t>(me.modBaseAddr));
+                    modSize = me.modBaseSize;
+                    // Bounded copy (strncpy trips -Wstringop-truncation).
+                    std::size_t pathLen = std::strlen(me.szExePath);
+                    if (pathLen >= sizeof(exePath))
+                        pathLen = sizeof(exePath) - 1;
+                    std::memcpy(exePath, me.szExePath, pathLen);
+                    exePath[pathLen] = '\0';
                     break;
                 }
             } while (Module32Next(modSnap, &me));
@@ -188,10 +282,19 @@ bool Trainer::AttachToGame()
     m_hProcess = h;
     m_pid = pid;
     m_moduleBase = base;
+    m_moduleSize = modSize;
     m_attached = true;
     m_player = 0;
     m_weapon = 0;
     m_haveSavedMaxDamage = false;
+    // Fresh attach: the player-pointer address is unknown again.
+    m_gamePtGame = 0;
+    m_discovered = false;
+    m_scanDone = false;
+    // The exe version, for the UI footer only (never a gate).
+    m_version[0] = '\0';
+    if (exePath[0])
+        QueryFileVersion(exePath, m_version, sizeof(m_version));
     return true;
 }
 
@@ -204,11 +307,16 @@ void Trainer::DetachFromGame()
     }
     m_pid = 0;
     m_moduleBase = kImageBase;
+    m_moduleSize = 0;
     m_attached = false;
     m_accessDenied = false;
     m_player = 0;
     m_weapon = 0;
     m_haveSavedMaxDamage = false;
+    m_gamePtGame = 0;
+    m_discovered = false;
+    m_scanDone = false;
+    m_version[0] = '\0';
     for (int i = 0; i < kCheatCount; ++i)
         m_cheatAvailable[i] = false;
 }
@@ -224,9 +332,46 @@ bool Trainer::ResolvePointers()
     if (!m_attached)
         return false;
 
+    // The Game_ptGame ADDRESS is found once per attach and cached; the
+    // chain itself (Game -> player -> weapon) is re-walked every tick,
+    // because the Game object is recreated on mission loads.
+    if (!m_gamePtGame)
+    {
+        // Fast path: the known 1.0 address.
+        const std::uint32_t fastAddr = Remote(kGamePtGameVa);
+        if (TryResolvePlayer(fastAddr))
+        {
+            m_gamePtGame = fastAddr;
+            m_discovered = false;
+            return true;
+        }
+        // Discovery path: find it by scanning the exe image.  Runs once
+        // per attach, only when the fast path fails.
+        if (!m_scanDone)
+        {
+            m_scanDone = true;
+            const std::uint32_t found = ScanForGamePtGame();
+            if (found)
+            {
+                m_gamePtGame = found;
+                m_discovered = true;
+                return true;  // chain already validated by the scan
+            }
+        }
+        return false;
+    }
+
+    // Re-walk the chain from the cached address.  A transient failure
+    // (mission loading) just means "no target this tick" — the cached
+    // address stays valid, so no re-scan.
+    return TryResolvePlayer(m_gamePtGame);
+}
+
+bool Trainer::TryResolvePlayer(std::uint32_t gamePtGameAddr)
+{
     // Game_ptGame -> Game_s*
     std::uint32_t game = 0;
-    if (!ReadU32(Remote(kGamePtGameVa), game) || !IsPlausiblePointer(game))
+    if (!ReadU32(gamePtGameAddr, game) || !IsPlausiblePointer(game))
         return false;
 
     // Game_s.aptPlayerQTaskRef[2] -> QReference_s*
@@ -270,6 +415,83 @@ bool Trainer::ResolvePointers()
             m_cheatAvailable[i] = true;
     }
     return true;
+}
+
+std::uint32_t Trainer::ScanForGamePtGame()
+{
+    if (!m_attached || !m_moduleSize)
+        return 0;
+
+    // Read the whole exe image into a local buffer (64 KB chunks, so a
+    // single unreadable page cannot fail the entire read; failed chunks
+    // stay 0xCC, which matches no pattern below).
+    std::vector<std::uint8_t> image(m_moduleSize, 0xCC);
+    const std::uint32_t kChunk = 64 * 1024;
+    for (std::uint32_t off = 0; off < m_moduleSize; off += kChunk)
+    {
+        const std::uint32_t n = (m_moduleSize - off < kChunk)
+            ? (m_moduleSize - off) : kChunk;
+        SIZE_T done = 0;
+        ReadProcessMemory(m_hProcess,
+            reinterpret_cast<LPCVOID>(
+                static_cast<std::uintptr_t>(m_moduleBase + off)),
+            &image[off], n, &done);
+        // A short/failed chunk just leaves 0xCC in place; the scan skips it.
+    }
+
+    // The image is the exe as loaded, so every addr32 below is already a
+    // runtime address (relocations applied by the loader).
+    const std::uint32_t lo = m_moduleBase;
+    const std::uint32_t hi = m_moduleBase + m_moduleSize;
+
+    std::set<std::uint32_t> tried;
+    const std::size_t kMaxAttempts = 512;
+    for (std::size_t i = 0; i + 6 <= image.size() &&
+         tried.size() < kMaxAttempts; ++i)
+    {
+        std::uint32_t candidate = 0;
+        bool have = false;
+        if (image[i] == kScanMovEaxMoffs)  // A1 <addr32>
+        {
+            candidate = static_cast<std::uint32_t>(image[i + 1])
+                | (static_cast<std::uint32_t>(image[i + 2]) << 8)
+                | (static_cast<std::uint32_t>(image[i + 3]) << 16)
+                | (static_cast<std::uint32_t>(image[i + 4]) << 24);
+            have = true;
+        }
+        else if (image[i] == kScanMovRegMem)  // 8B <modrm> <addr32>
+        {
+            const std::uint8_t modrm = image[i + 1];
+            bool isDisp32 = false;
+            for (int k = 0; k < 8; ++k)
+            {
+                if (modrm == kScanMovModrm[k])
+                {
+                    isDisp32 = true;
+                    break;
+                }
+            }
+            if (isDisp32)
+            {
+                candidate = static_cast<std::uint32_t>(image[i + 2])
+                    | (static_cast<std::uint32_t>(image[i + 3]) << 8)
+                    | (static_cast<std::uint32_t>(image[i + 4]) << 16)
+                    | (static_cast<std::uint32_t>(image[i + 5]) << 24);
+                have = true;
+            }
+        }
+        if (!have)
+            continue;
+        // Must point inside this module's image.
+        if (candidate < lo || candidate >= hi)
+            continue;
+        // Each distinct address is tried once.
+        if (!tried.insert(candidate).second)
+            continue;
+        if (TryResolvePlayer(candidate))
+            return candidate;
+    }
+    return 0;
 }
 
 void Trainer::ApplyCheats()
